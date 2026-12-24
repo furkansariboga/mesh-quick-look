@@ -10,6 +10,7 @@
 set -euo pipefail
 cd "$(dirname "$0")/.."
 
+mkdir -p build
 generator="Unix Makefiles"
 command -v ninja >/dev/null && generator=Ninja
 cmake -S . -B build/release -G "$generator" -DCMAKE_BUILD_TYPE=Release >build/configure.log ||
