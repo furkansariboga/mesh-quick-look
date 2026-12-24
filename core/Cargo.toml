@@ -1,0 +1,24 @@
+[package]
+name = "mesh-core"
+version = "1.0.0"
+edition = "2021"
+rust-version = "1.87"
+license = "MIT"
+description = "Reads finite element and CFD meshes and does the camera math for Mesh Quick Look"
+publish = false
+
+[lib]
+crate-type = ["rlib", "staticlib"]
+
+[dependencies]
+miniz_oxide = { version = "0.9", features = ["with-alloc"] }
+quick-xml = "0.43"
+
+[profile.release]
+lto = true
+codegen-units = 1
+strip = "debuginfo"
+
+[profile.test]
+opt-level = 1
+overflow-checks = true

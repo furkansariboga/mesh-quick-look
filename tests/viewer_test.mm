@@ -1,0 +1,225 @@
+// Sends real event objects to the viewer and checks what the camera does:
+// viewer-test <samples>
+#import <Cocoa/Cocoa.h>
+
+#import "MQLViewerView.h"
+
+static int failures = 0;
+#define CHECK(condition)                                                                       \
+    do {                                                                                       \
+        if (!(condition)) ++failures, printf("line %d: failed: %s\n", __LINE__, #condition); \
+    } while (0)
+
+// AppKit has no public way to make these events.
+@interface GestureEvent : NSEvent
+@property(nonatomic) NSPoint point;
+@property(nonatomic) CGFloat amount;
+@end
+@implementation GestureEvent
+- (NSPoint)locationInWindow { return self.point; }
+- (CGFloat)magnification { return self.amount; }
+- (float)rotation { return (float)self.amount; }
+@end
+
+static NSWindow *window;
+static MQLViewerView *viewer;
+
+static void mouse(NSEventType type, CGFloat x, CGFloat y, NSEventModifierFlags flags, NSInteger clicks) {
+    NSEvent *e = [NSEvent mouseEventWithType:type location:NSMakePoint(x, y) modifierFlags:flags timestamp:0
+                                windowNumber:window.windowNumber context:nil eventNumber:0 clickCount:clicks pressure:1];
+    NSView *v = [viewer hitTest:NSMakePoint(x, y)];
+    CHECK(v == viewer.eventView);
+    switch (type) {
+        case NSEventTypeLeftMouseDown: [v mouseDown:e]; break;
+        case NSEventTypeLeftMouseDragged: [v mouseDragged:e]; break;
+        case NSEventTypeLeftMouseUp: [v mouseUp:e]; break;
+        case NSEventTypeRightMouseDown: [v rightMouseDown:e]; break;
+        case NSEventTypeRightMouseDragged: [v rightMouseDragged:e]; break;
+        default: abort();
+    }
+}
+static void drag(CGFloat dx, CGFloat dy, NSEventModifierFlags flags) {
+    mouse(NSEventTypeLeftMouseDown, 300, 200, flags, 1);
+    for (int i = 1; i <= 5; ++i) mouse(NSEventTypeLeftMouseDragged, 300 + dx * i / 5, 200 + dy * i / 5, flags, 1);
+    mouse(NSEventTypeLeftMouseUp, 300 + dx, 200 + dy, flags, 1);
+}
+static void scroll(int dx, int dy, bool trackpad, CGEventFlags flags) {
+    CGEventRef e = CGEventCreateScrollWheelEvent(nullptr, trackpad ? kCGScrollEventUnitPixel : kCGScrollEventUnitLine, 2, dy, dx);
+    if (trackpad) {
+        CGEventSetIntegerValueField(e, kCGScrollWheelEventIsContinuous, 1);
+        CGEventSetIntegerValueField(e, kCGScrollWheelEventScrollPhase, 2);  // changed
+    }
+    CGEventSetFlags(e, flags);
+    [viewer.eventView scrollWheel:[NSEvent eventWithCGEvent:e]];
+    CFRelease(e);
+}
+static double value(NSString *key) { return viewer.cameraState[key].doubleValue; }
+static bool turned(NSDictionary *a) {
+    double dot = 0;
+    for (NSString *k in @[ @"qx", @"qy", @"qz", @"qw" ]) dot += [a[k] doubleValue] * value(k);
+    return fabs(dot) < 0.9999;
+}
+static bool moved(NSDictionary *a) {
+    double d = 0;
+    for (NSString *k in @[ @"x", @"y", @"z" ]) d += fabs([a[k] doubleValue] - value(k));
+    return d > 0.1;
+}
+static bool zoomed(NSDictionary *a) { return fabs([a[@"halfHeight"] doubleValue] / value(@"halfHeight") - 1) > 0.001; }
+
+static NSError *load(NSString *path) {
+    __block NSError *result = nil;
+    __block BOOL done = NO;
+    [viewer loadURL:[NSURL fileURLWithPath:path] completion:^(NSError *error) { result = error; done = YES; }];
+    NSDate *limit = [NSDate dateWithTimeIntervalSinceNow:60];
+    while (!done && limit.timeIntervalSinceNow > 0) [NSRunLoop.currentRunLoop runUntilDate:[NSDate dateWithTimeIntervalSinceNow:0.02]];
+    CHECK(done);
+    return result;
+}
+
+static NSBitmapImageRep *picture(NSString *saveTo) {
+    NSBitmapImageRep *rep = [NSBitmapImageRep imageRepWithData:[viewer snapshot].TIFFRepresentation];
+    if (saveTo) [[rep representationUsingType:NSBitmapImageFileTypePNG properties:@{}] writeToFile:saveTo atomically:YES];
+    return rep;
+}
+static void show(NSUInteger entry, NSUInteger step) {
+    __block BOOL done = NO;
+    [viewer showEntry:entry step:step completion:^{ done = YES; }];
+    NSDate *limit = [NSDate dateWithTimeIntervalSinceNow:20];
+    while (!done && limit.timeIntervalSinceNow > 0) [NSRunLoop.currentRunLoop runUntilDate:[NSDate dateWithTimeIntervalSinceNow:0.02]];
+    CHECK(done);
+}
+// How much of the picture differs from the background.
+static double coverage(NSBitmapImageRep *r) {
+    NSColor *background = [r colorAtX:1 y:1];
+    int hits = 0, total = 0;
+    for (NSInteger y = 0; y < r.pixelsHigh; y += 7)
+        for (NSInteger x = 0; x < r.pixelsWide; x += 7, ++total) {
+            NSColor *c = [r colorAtX:x y:y];
+            hits += fabs(c.redComponent - background.redComponent) + fabs(c.blueComponent - background.blueComponent) > 0.05;
+        }
+    return total ? (double)hits / total : 0;
+}
+
+int main(int argc, char **argv) {
+    @autoreleasepool {
+        if (argc != 2) return 64;
+        NSString *samples = @(argv[1]);
+        [NSApplication sharedApplication];
+        NSApp.activationPolicy = NSApplicationActivationPolicyProhibited;
+        window = [[NSWindow alloc] initWithContentRect:NSMakeRect(0, 0, 600, 400) styleMask:NSWindowStyleMaskTitled
+                                               backing:NSBackingStoreBuffered defer:NO];
+        viewer = [[MQLViewerView alloc] initWithFrame:NSMakeRect(0, 0, 600, 400)];
+        window.contentView = viewer;
+
+        for (NSString *name in @[ @"plate.msh", @"block.vtk", @"block.vtu", @"block.vts", @"block.msh", @"block.inp" ]) {
+            CHECK(load([samples stringByAppendingPathComponent:name]) == nil);
+            double c = coverage(picture([samples stringByAppendingFormat:@"/view-%@.png", name]));
+            printf("%s covers %.0f%% of the view\n", name.UTF8String, c * 100);
+            CHECK(c > 0.15 && c < 0.9);
+        }
+        CHECK(load([samples stringByAppendingPathComponent:@"plate.msh"]) == nil);
+        NSDictionary *fitted = viewer.cameraState, *s;
+        // Nothing moves until the user does something.
+        NSBitmapImageRep *before = picture([samples stringByAppendingString:@"/view-still.png"]);
+        [NSRunLoop.currentRunLoop runUntilDate:[NSDate dateWithTimeIntervalSinceNow:3]];
+        CHECK([viewer.cameraState isEqual:fitted]);
+        NSBitmapImageRep *after = picture([samples stringByAppendingString:@"/view-still.png"]);
+        CHECK([before.TIFFRepresentation isEqual:after.TIFFRepresentation]);
+
+        drag(80, 30, 0);
+        CHECK(turned(fitted) && !zoomed(fitted));
+        picture([samples stringByAppendingString:@"/view-rotated.png"]);
+
+        s = viewer.cameraState, drag(60, 20, NSEventModifierFlagShift);
+        CHECK(!turned(s) && moved(s) && !zoomed(s));
+        s = viewer.cameraState, drag(0, 40, NSEventModifierFlagOption);
+        CHECK(!turned(s) && value(@"halfHeight") < [s[@"halfHeight"] doubleValue]);
+        s = viewer.cameraState;
+        mouse(NSEventTypeRightMouseDown, 200, 200, 0, 1), mouse(NSEventTypeRightMouseDragged, 240, 230, 0, 1);
+        CHECK(!turned(s) && moved(s) && !zoomed(s));
+
+        // Double-click shows everything again.
+        mouse(NSEventTypeLeftMouseDown, 300, 200, 0, 2), mouse(NSEventTypeLeftMouseUp, 300, 200, 0, 2);
+        CHECK(value(@"magnification") > 0.9 && value(@"magnification") < 3);
+
+        s = viewer.cameraState, scroll(0, 3, false, 0);  // a wheel, rolled away
+        CHECK(!turned(s) && value(@"halfHeight") < [s[@"halfHeight"] doubleValue]);
+        s = viewer.cameraState, scroll(0, -3, false, 0);
+        CHECK(value(@"halfHeight") > [s[@"halfHeight"] doubleValue]);
+        s = viewer.cameraState, scroll(25, 10, true, 0);  // two fingers
+        CHECK(!turned(s) && moved(s) && !zoomed(s));
+        s = viewer.cameraState, scroll(0, 10, true, kCGEventFlagMaskAlternate);
+        CHECK(!turned(s) && zoomed(s));
+
+        GestureEvent *g = [[GestureEvent alloc] init];
+        g.point = NSMakePoint(350, 220);
+        g.amount = 0.3;
+        s = viewer.cameraState, [viewer.eventView magnifyWithEvent:g];
+        CHECK(!turned(s) && fabs([s[@"halfHeight"] doubleValue] / value(@"halfHeight") - 1.3) < 1e-6);
+        g.amount = 15;
+        s = viewer.cameraState, [viewer.eventView rotateWithEvent:g];
+        CHECK(turned(s) && !zoomed(s));
+        [viewer.eventView smartMagnifyWithEvent:g];
+        CHECK(value(@"magnification") > 0.9 && value(@"magnification") < 3);
+
+        // The tool changes what a plain drag does.
+        viewer.tool = MQLToolMove;
+        s = viewer.cameraState, drag(40, 0, 0);
+        CHECK(!turned(s) && moved(s));
+        viewer.tool = MQLToolZoom;
+        s = viewer.cameraState, drag(0, 40, 0);
+        CHECK(!turned(s) && zoomed(s));
+
+        // Another result or step changes the colors, but not the camera.
+        mouse(NSEventTypeLeftMouseDown, 300, 200, 0, 2), mouse(NSEventTypeLeftMouseUp, 300, 200, 0, 2);
+        CHECK(viewer.entryLabels.count > 2);
+        NSUInteger last = viewer.step;
+        CHECK(viewer.entry > 0 && last == 3);
+        NSBitmapImageRep *stress = picture(nil);
+        s = viewer.cameraState;
+        show(viewer.entry, 0);
+        CHECK(viewer.step == 0);
+        CHECK(![picture(nil).TIFFRepresentation isEqual:stress.TIFFRepresentation]);
+        show(viewer.entry, 99);
+        CHECK(viewer.step == last);
+        CHECK([picture(nil).TIFFRepresentation isEqual:stress.TIFFRepresentation]);
+        show(0, 0);
+        CHECK(viewer.entry == 0);
+        NSBitmapImageRep *groups = picture([samples stringByAppendingString:@"/view-groups.png"]);
+        CHECK(![groups.TIFFRepresentation isEqual:stress.TIFFRepresentation]);
+        viewer.showsEdges = NO;
+        CHECK(![picture(nil).TIFFRepresentation isEqual:groups.TIFFRepresentation]);
+        viewer.showsEdges = YES;
+        CHECK([viewer.cameraState isEqual:s]);
+
+        // The picture for the README, with the text and the color scale.
+        [viewer setFrameSize:NSMakeSize(900, 560)];
+        CHECK(load([samples stringByAppendingPathComponent:@"plate.msh"]) == nil);
+        NSBitmapImageRep *full = [viewer pictureWithScale:2];
+        CHECK(full.pixelsWide == 1800 && full.pixelsHigh == 1120);
+        [[full representationUsingType:NSBitmapImageFileTypePNG properties:@{}] writeToFile:[samples stringByAppendingString:@"/preview.png"] atomically:YES];
+        NSBitmapImageRep *controls = [viewer bitmapImageRepForCachingDisplayInRect:viewer.bounds];
+        [viewer cacheDisplayInRect:viewer.bounds toBitmapImageRep:controls];
+        [[controls representationUsingType:NSBitmapImageFileTypePNG properties:@{}] writeToFile:[samples stringByAppendingString:@"/controls.png"] atomically:YES];
+        [viewer setFrameSize:NSMakeSize(600, 400)];
+        // A damaged file and one that isn't a mesh give a message.
+        for (NSString *name in @[ @"damaged.vtu", @"other.msh", @"other.inp" ]) {
+            NSError *error = load([samples stringByAppendingPathComponent:name]);
+            CHECK(error.localizedDescription.length > 10);
+            printf("%s: %s\n", name.UTF8String, error.localizedDescription.UTF8String ?: "");
+        }
+
+        // Quick Look keeps the keyboard, and dragging doesn't move the window.
+        CHECK(!viewer.eventView.acceptsFirstResponder && !viewer.eventView.mouseDownCanMoveWindow);
+        CHECK([viewer.eventView acceptsFirstMouse:nil]);
+
+        [viewer setFrameSize:NSMakeSize(200, 120)];  // a Finder column
+        [viewer setFrameSize:NSMakeSize(600, 400)];
+        CHECK(load(@"/nonexistent/a.vtu") != nil);
+        [viewer setFrameSize:NSMakeSize(610, 410)];
+        for (NSView *v in viewer.subviews)
+            if ([v isKindOfClass:NSVisualEffectView.class]) CHECK(v.hidden);  // no tools on top of the message
+    }
+    printf(failures ? "%d checks failed\n" : "all checks passed\n", failures);
+    return failures != 0;
+}
