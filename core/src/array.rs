@@ -256,7 +256,10 @@ impl Encoding {
         let Some(head_size) = blocks.checked_add(3).and_then(|n| n.checked_mul(word)).filter(|&n| n <= data.len()) else { return Ok(None) };
         let (head, body) = if is_base64 {
             let (head, used) = base64(data, head_size);
-            (Cow::Owned(head), Cow::Owned(base64(&data[used..], usize::MAX - 8).0))
+            // Only what belongs to this array: others may follow without a gap.
+            let packed = (0..blocks).try_fold(0usize, |sum, b| sum.checked_add(self.header_number(&head, 3 + b)?));
+            let Some(packed) = packed else { return Ok(None) };
+            (Cow::Owned(head), Cow::Owned(base64(&data[used..], packed).0))
         } else {
             (Cow::Borrowed(&data[..head_size]), Cow::Borrowed(&data[head_size..]))
         };

@@ -68,6 +68,7 @@ void mql_texture(uint8_t pixels[MQLTextureWidth * MQLTextureHeight * 4]);
 
 // Draws a still picture: premultiplied RGBA, sRGB, top row first.
 // `size` must be width * height * 4, and both at most 2048.
+// False if that takes too long.
 bool mql_model_thumbnail(const MQLModel *model, uint32_t width, uint32_t height, uint8_t *pixels, size_t size);
 
 typedef enum { MQLViewIso, MQLViewFront, MQLViewBack, MQLViewLeft, MQLViewRight, MQLViewTop, MQLViewBottom } MQLStandardView;

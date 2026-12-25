@@ -449,3 +449,112 @@ fn thumbnails_show_the_results() {
     let has = |f: fn(&[u8]) -> bool| picture.chunks(4).filter(|p| p[3] == 255 && f(p)).count() > 200;
     assert!(has(|p| p[0] > p[2].saturating_add(60)) && has(|p| p[2] > p[0].saturating_add(60)), "red and blue");
 }
+
+const SQUARE: &str = "*NODE\n1,0,0,0\n2,1,0,0\n3,1,1,0\n4,0,1,0\n";
+const CUBE: &str = "*NODE\n1,0,0,0\n2,1,0,0\n3,1,1,0\n4,0,1,0\n5,0,0,1\n6,1,0,1\n7,1,1,1\n8,0,1,1\n";
+
+fn groups(m: &Model) -> Vec<&str> {
+    m.visible_groups().iter().map(|g| &m.group_names[g.0][..]).collect()
+}
+
+#[test]
+fn abaqus_set_of_sets_has_the_section() {
+    let elements = "5,2,0,0\n6,2,1,0\n*ELEMENT,TYPE=S4,ELSET=E1\n1,1,2,3,4\n*ELEMENT,TYPE=S4,ELSET=E2\n2,2,5,6,3\n";
+    let m = read("a.inp", format!("{SQUARE}{elements}*ELSET,ELSET=ALL\nE1,E2\n*SHELL SECTION,ELSET=All,MATERIAL=steel\n1.\n"));
+    assert_eq!(groups(&m), ["All (steel)"]);
+}
+
+#[test]
+fn abaqus_elements_in_one_place() {
+    let m = read("a.inp", format!("{CUBE}*ELEMENT,TYPE=C3D8,ELSET=A\n1,1,2,3,4,5,6,7,8\n*ELEMENT,TYPE=C3D8,ELSET=B\n2,1,2,3,4,5,6,7,8\n"));
+    assert_eq!((m.faces.len(), m.cell_count), (6, 2));
+    near(volume(&m), 1.0);
+}
+
+#[test]
+fn abaqus_collapsed_brick_is_no_damage() {
+    let m = read("a.inp", format!("{CUBE}*ELEMENT,TYPE=C3D8\n1,1,2,3,3,5,6,7,7\n"));
+    assert_eq!((m.faces.len(), m.notes.len()), (5, 0), "{:?}", m.notes);
+    near(volume(&m), 0.5);
+    // A node that is not there still is.
+    let m = read("a.inp", format!("{CUBE}*ELEMENT,TYPE=C3D8\n1,1,2,3,4,5,6,7,99\n"));
+    assert_eq!(m.notes.len(), 1);
+}
+
+#[test]
+fn abaqus_elements_with_more_nodes_than_their_type() {
+    // Gmsh writes wedges of the second order as C3D6.
+    let m = read("a.inp", format!("{CUBE}*ELEMENT,TYPE=C3D6\n1,1,2,3,5,6,7,1,1,1,\n2,3,4,5,6,7,8,1,2,\n3,4\n2,1,3,4,5,7,8\n"));
+    assert_eq!((m.cell_count, m.faces.len()), (2, 8));
+    near(volume(&m), 1.0);
+}
+
+#[test]
+fn gmsh_elements_of_the_third_order() {
+    // A square with border lines that have two nodes of their own between the ends.
+    let mut s = String::from("$MeshFormat\n2.2 0 8\n$EndMeshFormat\n$Nodes\n16\n");
+    let corners = [[0, 0], [3, 0], [3, 3], [0, 3]];
+    for p in corners {
+        s += &format!("{} {} {} 0\n", 1 + corners.iter().position(|c| *c == p).unwrap(), p[0], p[1]);
+    }
+    let mut n = 5;
+    for i in 0..4 {
+        let (a, b) = (corners[i], corners[(i + 1) % 4]);
+        for t in 1..3 {
+            s += &format!("{n} {} {} 0\n", a[0] + (b[0] - a[0]) / 3 * t, a[1] + (b[1] - a[1]) / 3 * t);
+            n += 1;
+        }
+    }
+    s += "13 1 1 0\n14 2 1 0\n15 2 2 0\n16 1 2 0\n$EndNodes\n$Elements\n2\n1 26 2 1 1 1 2 5 6\n";
+    s += "2 36 2 2 1 1 2 3 4 5 6 7 8 9 10 11 12 13 14 15 16\n$EndElements\n";
+    let m = read("a.msh", s);
+    assert_eq!((m.faces.len(), m.lines.len()), (1, 0));
+
+    // A pyramid with 30 nodes.
+    let nodes: String = (1..=30).map(|i| format!("{i} {} {} {}\n", i % 2, i / 2 % 2, i / 4)).collect();
+    let list: String = (1..=30).map(|i| format!(" {i}")).collect();
+    let m = read("a.msh", format!("$MeshFormat\n2.2 0 8\n$EndMeshFormat\n$Nodes\n30\n{nodes}$EndNodes\n$Elements\n1\n1 118 2 1 1{list}\n$EndElements\n"));
+    assert_eq!(m.faces.len(), 5);
+}
+
+#[test]
+fn vtk_cells_that_are_switched_off() {
+    let ghosts = "CELL_DATA 4\nFIELD FieldData 1\nvtkGhostType 1 4 unsigned_char\n0 32 0 1\n";
+    let points = "0 0 0 1 0 0 2 0 0 0 1 0 1 1 0 2 1 0 0 2 0 1 2 0 2 2 0";
+    let m = read("a.vtk", format!("# vtk DataFile Version 3.0\nt\nASCII\nDATASET STRUCTURED_GRID\nDIMENSIONS 3 3 1\nPOINTS 9 float\n{points}\n{ghosts}"));
+    assert_eq!((m.faces.len(), m.entries.len()), (2, 1));
+    let cells = "CELLS 4 20\n4 0 1 4 3\n4 1 2 5 4\n4 3 4 7 6\n4 4 5 8 7\nCELL_TYPES 4\n9 9 9 9\n";
+    let m = read("a.vtk", format!("# vtk DataFile Version 3.0\nt\nASCII\nDATASET UNSTRUCTURED_GRID\nPOINTS 9 float\n{points}\n{cells}{ghosts}"));
+    assert_eq!((m.faces.len(), m.entries.len()), (2, 1));
+    let array = |name: &str, kind: &str, c: usize, v: &str| format!("<DataArray type=\"{kind}\" Name=\"{name}\" NumberOfComponents=\"{c}\" format=\"ascii\">{v}</DataArray>");
+    let m = read(
+        "a.vts",
+        format!(
+            "<VTKFile type=\"StructuredGrid\"><StructuredGrid WholeExtent=\"0 2 0 2 0 0\"><Piece Extent=\"0 2 0 2 0 0\"><CellData>{}</CellData><Points>{}</Points></Piece></StructuredGrid></VTKFile>",
+            array("vtkGhostType", "UInt8", 1, "0 32 0 1"),
+            array("Points", "Float32", 3, points)
+        ),
+    );
+    assert_eq!((m.faces.len(), m.entries.len()), (2, 1));
+}
+
+#[test]
+fn vtk_xml_with_latin_1_names() {
+    let good = String::from_utf8(fixtures::vtu(ASCII)).unwrap();
+    assert!(good.contains("\"temperature\""));
+    let data = good.replace("\"temperature\"", "\"#\"");
+    let at = data.find("\"#\"").unwrap() + 1;
+    let mut data = data.into_bytes();
+    data[at] = 0xE7;
+    entry(&read("a.vtu", data), "ç");
+}
+
+#[test]
+fn first_point_far_from_the_mesh() {
+    // At this distance, floats have steps of 0.5.
+    let p = |x: f64, y: f64| format!("{} {} 0 ", 5e6 + x, 5e6 + y);
+    let points = format!("0 0 0 {}{}{}{}", p(0.0, 0.0), p(0.1, 0.0), p(0.1, 0.1), p(0.0, 0.1));
+    let m = read("a.vtk", format!("# vtk DataFile Version 3.0\nt\nASCII\nDATASET POLYDATA\nPOINTS 5 double\n{points}\nPOLYGONS 1 5\n4 1 2 3 4\n"));
+    near(m.size[0], 0.1);
+    near(m.size[1], 0.1);
+}

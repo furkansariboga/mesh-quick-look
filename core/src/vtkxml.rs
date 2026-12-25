@@ -2,13 +2,12 @@
 //! .vts, .vtr and .vti.
 
 use crate::array::{parse_text, Array, Compressor, Encoding, Kind};
-use crate::element::Element;
 use crate::field::{self, Location};
 use crate::mesh::Mesh;
-use crate::model::{Error, Result, NONE, TOO_LARGE};
+use crate::model::{Error, Result, TOO_LARGE};
 use crate::scan::{self, Cursor};
 use crate::structured;
-use crate::vtk::{add_cell, Cells};
+use crate::vtk::{add_cell, hide_ghosts, Cells, GHOSTS};
 use crate::xml::{Element as Tag, Node, Xml};
 
 const DAMAGED: &str = "The file is damaged or incomplete.";
@@ -79,6 +78,9 @@ fn numbers<const N: usize>(tag: &Tag, name: &str) -> Option<[f64; N]> {
 fn size(tag: &Tag, name: &str) -> usize {
     tag.integer(name).and_then(|n| usize::try_from(n).ok()).unwrap_or(0)
 }
+
+/// Results that are put together at the same time, each step on its own.
+const MAX_PENDING: usize = 4000;
 
 /// Results of one kind, put together from all pieces.
 struct Pending {
@@ -187,6 +189,7 @@ impl<'a> Piece<'a> {
             if points.len() < self.points * 3 {
                 return Err(DAMAGED.into());
             }
+            mesh.center_on([0, 1, 2].map(|k| points.float(3 * (self.points / 2) + k)));
             for i in 0..self.points {
                 mesh.add_point([0, 1, 2].map(|k| points.float(3 * i + k)))?;
             }
@@ -201,15 +204,7 @@ impl<'a> Piece<'a> {
                         return Err(DAMAGED.into());
                     }
                     let polyhedra = if (0..self.cells).any(|i| types.integer(i) == 42) { self.polyhedra(d, mesh)? } else { None };
-                    // Copies of cells in other pieces, and cells that were switched off.
-                    let ghosts = match self.find(b"CellData", "vtkGhostType") {
-                        Some(raw) => Some(d.decode(raw, self.cells, mesh)?),
-                        None => None,
-                    };
                     cells.each(|i, nodes| {
-                        if ghosts.as_ref().is_some_and(|g| g.integer(i) > 0 && g.integer(i) & 33 != 0) {
-                            return mesh.add_element(Element::Hidden, &[], NONE);
-                        }
                         let kind = types.integer(i);
                         if kind == 42 {
                             nodes.clear();
@@ -231,7 +226,7 @@ impl<'a> Piece<'a> {
             }
             _ => {
                 let e = self.extent.or(grid.extent).ok_or(DAMAGED)?;
-                let dimensions = [0, 1, 2].map(|k| (e[2 * k + 1] - e[2 * k]) as i64 + 1);
+                let dimensions = [0, 1, 2].map(|k| ((e[2 * k + 1] - e[2 * k]) as i64).saturating_add(1));
                 let (all, _) = structured::counts(dimensions).ok_or("The size of the grid is damaged, or it is too large to preview.")?;
                 let n = dimensions.map(|d| d as usize);
                 selection = Some(match &grid.shape[..] {
@@ -263,13 +258,18 @@ impl<'a> Piece<'a> {
             }
         }
 
+        if let Some(raw) = self.find(b"CellData", GHOSTS) {
+            let all = selection.as_ref().map_or(mesh.elements.len() - first_cell, |s| s.all_cells);
+            let ghosts = d.decode(raw, all, mesh)?;
+            hide_ghosts(mesh, &ghosts, first_cell, selection.as_ref());
+        }
         for raw in &self.arrays {
             let (location, first, stored) = match &raw.parent[..] {
                 b"PointData" => (Location::Point, first_point, mesh.points.len() - first_point),
                 b"CellData" => (Location::Cell, first_cell, mesh.elements.len() - first_cell),
                 _ => continue,
             };
-            if raw.kind.is_none() || stored == 0 || raw.name == "vtkGhostType" {
+            if raw.kind.is_none() || stored == 0 || raw.name == GHOSTS {
                 continue; // text, or nothing to show
             }
             let (items, select) = match (&selection, location) {
@@ -278,6 +278,10 @@ impl<'a> Piece<'a> {
                 _ => (stored, None),
             };
             let c = raw.components;
+            if pending.len() >= MAX_PENDING && !pending.iter().any(|p| p.name == raw.name) {
+                mesh.fields.skipped += 1;
+                continue; // before decoding it
+            }
             let array = match d.decode(raw, items.saturating_mul(c), mesh) {
                 Ok(a) if a.len() / c.max(1) >= items => a,
                 Err(Error::Cancelled) => return Err(Error::Cancelled),
@@ -288,6 +292,10 @@ impl<'a> Piece<'a> {
             };
             let same = |p: &Pending| p.name == raw.name && p.location == location && p.components == c && p.step == raw.step;
             let known = pending.iter().position(same);
+            if known.is_none() && pending.len() >= MAX_PENDING {
+                mesh.fields.skipped += 1;
+                continue;
+            }
             let before = known.map_or(0, |i| pending[i].values.len() / c);
             if first < before || !mesh.fields.reserve(first + stored - before, c) {
                 continue;
@@ -327,7 +335,9 @@ pub fn read(data: &[u8], mesh: &mut Mesh) -> Result<()> {
     let budget = data.len().saturating_mul(1100).clamp(1_000_000, 1_500_000_000);
     let mut decoder = Decoder { encoding, appended, budget };
 
-    let mut xml = Xml::new(markup);
+    // The parser takes UTF-8 only. Other files are most likely Latin-1, and only names can have such letters.
+    let converted = std::str::from_utf8(markup).is_err().then(|| markup.iter().map(|&b| char::from(b)).collect::<String>());
+    let mut xml = Xml::new(converted.as_ref().map_or(markup, |s| s.as_bytes()));
     let mut grid = Grid { shape: vec![], extent: None, origin: [0.0; 3], spacing: [1.0; 3], direction: [1., 0., 0., 0., 1., 0., 0., 0., 1.] };
     let mut times: Vec<f64> = vec![];
     let mut time = None;
@@ -338,7 +348,12 @@ pub fn read(data: &[u8], mesh: &mut Mesh) -> Result<()> {
     let mut pending = vec![];
     let mut done = 0;
     let mut result = Ok(());
+    let mut nodes = 0usize;
     loop {
+        if nodes & 0xFFFF == 0 {
+            mesh.options.check()?;
+        }
+        nodes += 1;
         let node = match xml.next() {
             Ok(Some(n)) => n,
             Ok(None) => break,

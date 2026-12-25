@@ -9,6 +9,7 @@ use crate::model::{Error, Result, NONE, TOO_LARGE};
 use crate::scan::{self, Cursor};
 use std::borrow::Cow;
 use std::collections::HashMap;
+use std::rc::Rc;
 
 const DAMAGED: &str = "The file is damaged or incomplete.";
 
@@ -16,17 +17,42 @@ const DAMAGED: &str = "The file is damaged or incomplete.";
 fn node_count(kind: i64) -> Option<usize> {
     const COUNTS: [u16; 32] =
         [0, 2, 3, 4, 4, 8, 6, 5, 3, 6, 9, 10, 27, 18, 14, 1, 8, 20, 15, 13, 9, 10, 12, 15, 15, 21, 4, 5, 6, 20, 35, 56];
-    match kind {
-        1..=31 => Some(COUNTS[kind as usize].into()),
-        36 => Some(16),
-        37 => Some(25),
-        38 => Some(36),
-        90 => Some(40),
-        91 => Some(75),
-        92 => Some(64),
-        93 => Some(125),
-        _ => None,
-    }
+    let k = usize::try_from(kind).ok()?;
+    // The orders of a family follow one another. `o` is the order.
+    Some(match k {
+        1..=31 => COUNTS[k].into(),
+        62..=66 => k - 62 + 7, // lines
+        42..=46 => {
+            let o = k - 42 + 6;
+            (o + 1) * (o + 2) / 2
+        }
+        36..=38 => (k - 36 + 4).pow(2),
+        47..=51 => (k - 47 + 7).pow(2),
+        71..=75 => {
+            let o = k - 71 + 6;
+            (o + 1) * (o + 2) * (o + 3) / 6
+        }
+        92..=98 => (k - 92 + 4).pow(3),
+        90 | 91 | 106..=110 => {
+            let o = if k < 100 { k - 90 + 3 } else { k - 106 + 5 };
+            (o + 1).pow(2) * (o + 2) / 2
+        }
+        118..=124 => {
+            let o = k - 118 + 3;
+            (o + 1) * (o + 2) * (2 * o + 3) / 6
+        }
+        // With nodes on the edges only.
+        52..=56 => 3 * (k - 52 + 6),
+        39..=41 => 4 * (k - 39 + 3),
+        57..=61 => 4 * (k - 57 + 6),
+        137 => 16,
+        32 | 33 => 4 + 6 * (k - 32 + 3),
+        79..=83 => 4 + 6 * (k - 79 + 5),
+        99..=105 => 8 + 12 * (k - 99 + 2),
+        111..=117 => 6 + 9 * (k - 111 + 2),
+        125..=131 => 5 + 8 * (k - 125 + 2),
+        _ => return None,
+    })
 }
 
 /// The element, and where VTK's order finds its nodes in Gmsh's order.
@@ -38,12 +64,14 @@ fn shape(kind: i64) -> (Element, &'static [u8]) {
         26 => (Line, &[0, 2, 3, 1]),
         27 => (Line, &[0, 2, 3, 4, 1]),
         28 => (Line, &[0, 2, 3, 4, 5, 1]),
-        2 | 20..=25 => (Tri3, &[0, 1, 2]),
-        3 | 36..=38 => (Quad4, &[0, 1, 2, 3]),
-        4 | 29..=31 => (Tet4, &[0, 1, 2, 3]),
-        5 | 92 | 93 => (Hex8, &[0, 1, 2, 3, 4, 5, 6, 7]),
-        6 | 90 | 91 => (Wedge6, &[0, 1, 2, 3, 4, 5]),
-        7 => (Pyramid5, &[0, 1, 2, 3, 4]),
+        // The ends, and straight in between.
+        62..=66 => (Line, &[0, 1]),
+        2 | 20..=25 | 42..=46 | 52..=56 => (Tri3, &[0, 1, 2]),
+        3 | 36..=41 | 47..=51 | 57..=61 => (Quad4, &[0, 1, 2, 3]),
+        4 | 29..=33 | 71..=75 | 79..=83 | 137 => (Tet4, &[0, 1, 2, 3]),
+        5 | 92..=105 => (Hex8, &[0, 1, 2, 3, 4, 5, 6, 7]),
+        6 | 90 | 91 | 106..=117 => (Wedge6, &[0, 1, 2, 3, 4, 5]),
+        7 | 118..=131 => (Pyramid5, &[0, 1, 2, 3, 4]),
         9 => (Tri6, &[0, 1, 2, 3, 4, 5]),
         10 | 16 => (Quad8, &[0, 1, 2, 3, 4, 5, 6, 7]),
         11 => (Tet10, &[0, 1, 2, 3, 4, 5, 6, 7, 9, 8]),
@@ -77,7 +105,7 @@ impl Numbers {
     }
     fn find(&self, tag: i64) -> u32 {
         match self {
-            Numbers::Sequence(n) => u32::try_from(tag - 1).ok().filter(|&t| (t as usize) < *n).unwrap_or(NONE),
+            Numbers::Sequence(n) => u32::try_from(tag.saturating_sub(1)).ok().filter(|&t| (t as usize) < *n).unwrap_or(NONE),
             Numbers::Table(t) => usize::try_from(tag).ok().and_then(|i| t.get(i)).copied().unwrap_or(NONE),
             Numbers::Map(m) => m.get(&tag).copied().unwrap_or(NONE),
         }
@@ -93,6 +121,8 @@ struct Reader<'a, 'm, 'o> {
     version: f64,
     mesh: &'m mut Mesh<'o>,
     node_tags: Vec<i64>,
+    /// Made from `node_tags`, and good for the same number of them.
+    node_numbers: (usize, Rc<Numbers>),
     element_tags: Vec<i64>,
     /// The names of the physical groups, by dimension and number.
     names: HashMap<(i64, i64), String>,
@@ -128,6 +158,12 @@ impl<'a> Records<'_, 'a> {
 }
 
 impl<'a> Reader<'a, '_, '_> {
+    fn node_numbers(&mut self) -> Rc<Numbers> {
+        if self.node_numbers.0 != self.node_tags.len() {
+            self.node_numbers = (self.node_tags.len(), Rc::new(Numbers::new(&self.node_tags)));
+        }
+        self.node_numbers.1.clone()
+    }
     fn list(&mut self, kind: Kind, n: usize) -> Result<Array<'a>> {
         Records { cursor: &mut self.cursor, binary: self.binary, big: self.big }.list(kind, n)
     }
@@ -250,7 +286,7 @@ impl<'a> Reader<'a, '_, '_> {
         self.mesh.add_element(element, &list[..order.len()], group)
     }
     fn elements_2(&mut self) -> Result<()> {
-        let numbers = Numbers::new(&self.node_tags);
+        let numbers = self.node_numbers();
         let n = self.text_count()?;
         let mut done = 0;
         while done < n {
@@ -280,7 +316,7 @@ impl<'a> Reader<'a, '_, '_> {
         Ok(())
     }
     fn elements_4(&mut self) -> Result<()> {
-        let numbers = Numbers::new(&self.node_tags);
+        let numbers = self.node_numbers();
         let blocks = self.size()?;
         self.list(self.word, 3)?;
         for _ in 0..blocks {
@@ -306,7 +342,7 @@ impl<'a> Reader<'a, '_, '_> {
 
     /// Polygons and polyhedra, since version 4.2.
     fn polytopes(&mut self) -> Result<()> {
-        let numbers = Numbers::new(&self.node_tags);
+        let numbers = self.node_numbers();
         let blocks = self.size()?;
         self.list(self.word, 3)?;
         for _ in 0..blocks {
@@ -473,6 +509,7 @@ pub fn read(data: &[u8], mesh: &mut Mesh) -> Result<()> {
         version: 0.0,
         mesh,
         node_tags: vec![],
+        node_numbers: (0, Rc::new(Numbers::Sequence(0))),
         element_tags: vec![],
         names: HashMap::new(),
         entities: HashMap::new(),
@@ -481,6 +518,7 @@ pub fn read(data: &[u8], mesh: &mut Mesh) -> Result<()> {
     while let Some(line) = r.cursor.full_line() {
         // Text between sections is a comment.
         let Some(section) = line.strip_prefix(b"$").filter(|s| !s.starts_with(b"End")) else { continue };
+        r.mesh.options.check()?;
         let begin = r.cursor.at;
         let result = match section {
             b"MeshFormat" => {

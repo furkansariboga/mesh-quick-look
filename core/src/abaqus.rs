@@ -30,7 +30,7 @@ fn kind(name: &str) -> Option<Kind> {
     let number = |rest: &str| rest.bytes().take_while(u8::is_ascii_digit).try_fold(0usize, |n, b| n.checked_mul(10)?.checked_add(usize::from(b - b'0')));
     let after = |prefixes: &[&str]| prefixes.iter().find_map(|p| name.strip_prefix(p)).and_then(number).filter(|&n| n > 0);
 
-    if let Some(n) = after(&["DCC3D", "DC3D", "AC3D", "C3D", "COH3D", "CSS", "EMC3D", "Q3D", "SC", "F3D", "FC3D", "PC3D", "DGAP"]) {
+    if let Some(n) = after(&["DCC3D", "DC3D", "AC3D", "C3D", "COH3D", "CSS", "EMC3D", "Q3D", "SC", "F3D", "FC3D", "PC3D", "DGAP", "EC3D"]) {
         return match n {
             4 => of(Tet4, 4),
             5 => of(Pyramid5, 5),
@@ -72,7 +72,7 @@ fn kind(name: &str) -> Option<Kind> {
     }
     let flat = [
         "DCC2D", "DC2D", "AC2D", "DCCAX", "DCAX", "ACAX", "CPEG", "CPE", "CPS", "CGAX", "CAX", "STRI", "SFM3D", "M3D", "R3D", "DS", "S", "WARP2D",
-        "WARPF2D", "Q2D", "F2D", "FAX",
+        "WARPF2D", "Q2D", "F2D", "FAX", "COH2D", "COHAX",
     ];
     match after(&flat)? {
         3 => of(Tri3, 3),
@@ -174,6 +174,13 @@ struct Range {
 impl Range {
     fn has(&self, n: i64) -> bool {
         n >= self.first && n <= self.last && n.abs_diff(self.first).is_multiple_of(self.step.unsigned_abs())
+    }
+}
+
+fn add_member(ranges: &mut Vec<Range>, n: i64) {
+    match ranges.last_mut() {
+        Some(r) if r.step == 1 && r.last.checked_add(1) == Some(n) => r.last = n,
+        _ => ranges.push(Range { first: n, last: n, step: 1 }),
     }
 }
 
@@ -290,6 +297,8 @@ struct Reader<'m, 'o> {
     system: Transform,
     /// The names of the element sets as the file writes them.
     set_names: Vec<String>,
+    /// From the names in capitals to places in `set_names`.
+    set_numbers: HashMap<String, u32>,
     missing: Vec<String>,
     unsupported: Vec<String>,
 }
@@ -406,15 +415,17 @@ impl Reader<'_, '_> {
 
     fn set_number(&mut self, name: Option<&str>) -> u32 {
         let Some(name) = name.filter(|n| !n.is_empty()) else { return NONE };
-        // Few sets, and usually the last one.
-        if let Some(i) = self.set_names.iter().rposition(|n| n.eq_ignore_ascii_case(name)) {
-            return i as u32;
+        let key = name.to_ascii_uppercase();
+        if let Some(&i) = self.set_numbers.get(&key) {
+            return i;
         }
         if self.set_names.len() >= 20_000 {
             return NONE;
         }
         self.set_names.push(name.to_owned());
-        self.set_names.len() as u32 - 1
+        let i = self.set_names.len() as u32 - 1;
+        self.set_numbers.insert(key, i);
+        i
     }
 
     fn elements(&mut self, k: &Keyword, cursor: &mut Cursor) -> Result<()> {
@@ -428,7 +439,9 @@ impl Reader<'_, '_> {
             return Ok(());
         };
         let set = self.set_number(k.option("ELSET"));
+        let mut members: Vec<Range> = vec![];
         let mut record: Vec<i64> = vec![];
+        let mut too_long = false;
         let mut i = 0usize;
         while let Some(line) = Self::data_line(cursor) {
             if i & 0xFFFF == 0 {
@@ -437,15 +450,30 @@ impl Reader<'_, '_> {
             i += 1;
             // A long element goes on in the next line.
             let goes_on = line.ends_with(b",");
+            if too_long {
+                too_long = goes_on;
+                continue;
+            }
             let room = kind.nodes + 1 - record.len();
+            // Some programs write more nodes than the type has: these lines are no new elements.
+            too_long = goes_on && Self::cells_of(line).filter(|w| !w.is_empty()).nth(room).is_some();
             record.extend(Self::cells_of(line).filter(|w| !w.is_empty()).take(room).map(|w| whole(w).unwrap_or(-1)));
             if record.len() > kind.nodes || (record.len() > kind.least && !goes_on) {
                 let count = kind.element.nodes().unwrap_or(kind.nodes);
                 self.part().add_cell(record[0], kind.element, &record[1..=count], set, most)?;
+                add_member(&mut members, record[0]);
                 record.clear();
             }
         }
+        self.add_to_set(k, members);
         Ok(())
+    }
+
+    /// The elements of *ELEMENT and *ELGEN may be members of a set, which other sets can name.
+    fn add_to_set(&mut self, k: &Keyword, members: Vec<Range>) {
+        if let Some(set) = k.name_of("ELSET") {
+            self.part().element_sets.entry(set).or_default().extend(members);
+        }
     }
 
     fn sets(&mut self, k: &Keyword, cursor: &mut Cursor) -> Result<()> {
@@ -469,10 +497,7 @@ impl Reader<'_, '_> {
             }
             for w in Self::cells_of(line).filter(|w| !w.is_empty()) {
                 match whole(w) {
-                    Some(n) => match ranges.last_mut() {
-                        Some(r) if r.step == 1 && r.last + 1 == n => r.last = n,
-                        _ => ranges.push(Range { first: n, last: n, step: 1 }),
-                    },
+                    Some(n) => add_member(&mut ranges, n),
                     None => {
                         let other = scan::text(w).trim_matches('"').to_ascii_uppercase();
                         if is_nodes {
@@ -569,6 +594,7 @@ impl Reader<'_, '_> {
     fn generate_elements(&mut self, k: &Keyword, cursor: &mut Cursor) -> Result<()> {
         let most = self.mesh.options.max_items;
         let set = self.set_number(k.option("ELSET"));
+        let mut members = vec![];
         for row in Self::number_rows(cursor, usize::MAX) {
             self.mesh.options.check()?;
             let get = |i: usize, usual: i64| row.get(i).map(|&v| v as i64).filter(|&v| v != 0).unwrap_or(usual);
@@ -579,6 +605,7 @@ impl Reader<'_, '_> {
             let (kind, own_set) = (c.kind, c.set);
             let nodes = part.nodes[c.first as usize..(c.first + c.count) as usize].to_vec();
             let set = if set == NONE { own_set } else { set };
+            add_member(&mut members, master);
             let along = [(get(1, 1), get(2, 1), get(3, 1)), (get(4, 1), get(5, 0), get(6, 0)), (get(7, 1), get(8, 0), get(9, 0))];
             let total = along.iter().try_fold(1i64, |t, a| t.checked_mul(a.0.max(1))).filter(|&t| t <= most as i64).ok_or(TOO_LARGE)?;
             for n in 1..total {
@@ -589,8 +616,10 @@ impl Reader<'_, '_> {
                 // Zero stands for a node that is not there.
                 let copy: Vec<i64> = nodes.iter().map(|&n| if n == 0 { 0 } else { n.wrapping_add(node_step) }).collect();
                 part.add_cell(master.wrapping_add(number_step), kind, &copy, set, most)?;
+                add_member(&mut members, master.wrapping_add(number_step));
             }
         }
+        self.add_to_set(k, members);
         Ok(())
     }
 
@@ -600,6 +629,7 @@ impl Reader<'_, '_> {
             if line.starts_with(b"**") || is_data(line) {
                 continue;
             }
+            self.mesh.options.check()?;
             let mut whole_line = line.to_vec();
             while whole_line.ends_with(b",") && whole_line.len() < 10_000 {
                 let Some(more) = Self::data_line(&mut cursor) else { break };
@@ -688,40 +718,45 @@ impl Reader<'_, '_> {
     }
 
     fn place(&mut self, part: &Part, transform: &Transform, instance: &str) -> Result<()> {
+        self.mesh.options.check()?;
         let base = self.mesh.points.len() as u32;
+        if let Some(&p) = part.points.get(part.points.len() / 2) {
+            self.mesh.center_on(apply(transform, p));
+        }
         for &p in &part.points {
             self.mesh.add_point(apply(transform, p))?;
         }
         // Sections say what the parts are made of. Without them, use the sets.
-        let mut section_of: HashMap<u32, usize> = HashMap::new();
         let mut from_ranges: Vec<Option<usize>> = vec![None; part.cells.len()];
         let mut places: Option<Vec<(i64, u32)>> = None;
+        let mut work = 0usize;
         for (s, (set, _)) in part.sections.iter().enumerate() {
-            if let Some(i) = self.set_names.iter().position(|n| n.eq_ignore_ascii_case(set)) {
-                section_of.insert(i as u32, s);
-            }
             let Some(ranges) = part.element_sets.get(set) else { continue };
             let sorted = places.get_or_insert_with(|| {
                 let mut p: Vec<(i64, u32)> = part.cell_numbers.iter().enumerate().map(|(i, &n)| (n, i as u32)).collect();
                 p.sort_unstable();
                 p
             });
-            for (i, r) in ranges.iter().enumerate() {
-                if i & 0xFFF == 0 {
-                    self.mesh.options.check()?;
-                }
+            for r in ranges {
                 let start = sorted.partition_point(|p| p.0 < r.first);
                 for &(n, i) in sorted[start..].iter().take_while(|p| p.0 <= r.last) {
                     if r.has(n) {
                         from_ranges[i as usize] = Some(s);
                     }
+                    work += 1;
+                }
+                // Ranges can overlap as often as the file likes.
+                work += 16;
+                if work > 5_000_000 {
+                    self.mesh.options.check()?;
+                    work = 0;
                 }
             }
         }
         let mut nodes = vec![];
         let mut last: Option<((Option<usize>, u32), u32)> = None;
         for (i, c) in part.cells.iter().enumerate() {
-            let section = from_ranges[i].or_else(|| section_of.get(&c.set).copied());
+            let section = from_ranges[i];
             let group = match last {
                 Some((key, group)) if key == (section, c.set) => group,
                 _ => {
@@ -786,6 +821,7 @@ pub fn read(data: &[u8], path: &Path, mesh: &mut Mesh) -> Result<()> {
         scope: Scope::Model,
         system: IDENTITY,
         set_names: vec![],
+        set_numbers: HashMap::new(),
         missing: vec![],
         unsupported: vec![],
     };
@@ -842,6 +878,9 @@ mod tests {
         is("c3d20rh", Element::Hex20, 20);
         is("DC3D6", Element::Wedge6, 6);
         is("SC8R", Element::Hex8, 8);
+        is("EC3D8R", Element::Hex8, 8);
+        is("COH2D4", Element::Quad4, 4);
+        is("COHAX4P", Element::Quad4, 4);
         is("COH3D8", Element::Hex8, 8);
         is("S4R5", Element::Quad4, 4);
         is("S3", Element::Tri3, 3);

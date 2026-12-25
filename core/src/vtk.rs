@@ -2,7 +2,7 @@
 
 use crate::array::{parse_text, Array, Kind};
 use crate::element::Element;
-use crate::field::Location;
+use crate::field::{Field, Location};
 use crate::mesh::Mesh;
 use crate::model::{Error, Result, NONE};
 use crate::scan::{self, Cursor};
@@ -77,12 +77,38 @@ pub fn add_cell(mesh: &mut Mesh, kind: i64, nodes: &mut Vec<u32>, base: u32) -> 
         61 | 69 | 76 => Tri3,
         62 | 70 | 77 => Quad4,
         64 | 71 | 78 => Tet4,
-        65 | 72 | 79 => Hex8,
-        66 | 73 | 80 => Wedge6,
-        67 | 74 | 81 => Pyramid5,
+        67 | 72 | 79 => Hex8,
+        65 | 73 | 80 => Wedge6,
+        66 | 74 | 81 => Pyramid5,
         _ => Unknown,
     };
     mesh.add_element(element, nodes, NONE)
+}
+
+/// Copies of cells in other pieces, cells that were switched off, and cells
+/// that finer ones replace.
+const NOT_SHOWN: i64 = 1 | 32 | 8;
+pub const GHOSTS: &str = "vtkGhostType";
+
+/// Hides cells that VTK doesn't show either. `ghosts` has a number per cell of
+/// the file, and `first` is the place of the first one of them in the mesh.
+pub fn hide_ghosts(mesh: &mut Mesh, ghosts: &Array, first: usize, selection: Option<&Selection>) {
+    let is_hidden = |i: usize| {
+        let g = ghosts.integer(i);
+        g > 0 && g & NOT_SHOWN != 0
+    };
+    if selection.is_some_and(|s| s.is_solid) {
+        // What is behind a hidden cell was not stored.
+        if (0..ghosts.len()).any(is_hidden) {
+            mesh.note("Some cells of the grid are switched off in the file, but are shown here.");
+        }
+        return;
+    }
+    for (i, element) in mesh.elements[first..].iter_mut().enumerate() {
+        if is_hidden(selection.map_or(i, |s| s.cells[i] as usize)) {
+            *element = Element::Hidden;
+        }
+    }
 }
 
 /// Lists of nodes, one after the other.
@@ -223,7 +249,7 @@ impl<'a> Reader<'a, '_, '_> {
     }
 
     /// `place` is `None` for data that belongs to the whole file.
-    fn fields(&mut self, arrays: usize, place: Option<Location>, select: Option<&[u32]>) -> Result<()> {
+    fn fields(&mut self, arrays: usize, place: Option<Location>, selection: Option<&Selection>) -> Result<()> {
         let mut left = arrays;
         while left > 0 {
             let line = self.cursor.full_line().ok_or(DAMAGED)?;
@@ -247,13 +273,24 @@ impl<'a> Reader<'a, '_, '_> {
             let array = self.typed(Some(kind_word), n)?;
             match place {
                 Some(place) => {
-                    self.mesh.fields.add_array(title, place, components, self.time, &array, tuples, select);
+                    self.result(title, place, components, &array, tuples, selection);
                 }
                 None if n == 1 && ["timevalue", "time"].contains(&&title.to_lowercase()[..]) => self.time = Some(array.float(0)),
                 None => {}
             }
         }
         Ok(())
+    }
+
+    fn result(&mut self, title: String, place: Location, components: usize, array: &Array, items: usize, selection: Option<&Selection>) -> Option<&mut Field> {
+        if title == GHOSTS {
+            if place == Location::Cell {
+                hide_ghosts(self.mesh, array, 0, selection);
+            }
+            return None;
+        }
+        let select = selection.map(|s| if place == Location::Point { &s.points[..] } else { &s.cells[..] });
+        self.mesh.fields.add_array(title, place, components, self.time, array, items, select)
     }
 
     fn attributes(&mut self, selection: Option<&Selection>) -> Result<()> {
@@ -263,7 +300,7 @@ impl<'a> Reader<'a, '_, '_> {
         while let Some(line) = self.cursor.full_line() {
             let mut w = scan::words(line);
             let word = w.next().unwrap_or_default().to_ascii_uppercase();
-            let select = selection.map(|s| if place == Location::Point { &s.points[..] } else { &s.cells[..] });
+            self.mesh.options.check()?;
             let title = name(w.clone().next().unwrap_or_default());
             let mut minor = false;
             let (components, kind_word): (usize, Cow<[u8]>) = match &word[..] {
@@ -278,7 +315,7 @@ impl<'a> Reader<'a, '_, '_> {
                 }
                 b"FIELD" => {
                     let n = count(w.nth(1))?;
-                    self.fields(n, Some(place), select)?;
+                    self.fields(n, Some(place), selection)?;
                     continue;
                 }
                 b"LOOKUP_TABLE" => {
@@ -328,7 +365,7 @@ impl<'a> Reader<'a, '_, '_> {
             };
             let n = components.checked_mul(items).ok_or(DAMAGED)?;
             let array = self.typed(Some(&kind_word), n)?;
-            if let Some(field) = self.mesh.fields.add_array(title, place, components, self.time, &array, items, select) {
+            if let Some(field) = self.result(title, place, components, &array, items, selection) {
                 field.minor |= minor;
                 field.active = !field.minor && first;
                 first &= !field.active;
@@ -413,7 +450,9 @@ pub fn read(data: &[u8], mesh: &mut Mesh) -> Result<()> {
     match &shape[..] {
         b"UNSTRUCTURED_GRID" | b"POLYDATA" => {
             let points = points.ok_or(DAMAGED)?;
-            for i in 0..points.len() / 3 {
+            let n = points.len() / 3;
+            mesh.center_on([0, 1, 2].map(|k| points.float(3 * (n / 2) + k)));
+            for i in 0..n {
                 mesh.add_point([0, 1, 2].map(|k| points.float(3 * i + k)))?;
             }
             if shape[0] == b'U' {

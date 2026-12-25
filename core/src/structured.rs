@@ -14,6 +14,8 @@ pub struct Selection {
     pub cells: Vec<u32>,
     pub all_points: usize,
     pub all_cells: usize,
+    /// The grid has an inside, which was left out.
+    pub is_solid: bool,
 }
 
 /// The number of points and cells of a grid. `None`: not possible, or too many.
@@ -48,8 +50,8 @@ pub fn add(mesh: &mut Mesh, dimensions: [i64; 3], point: impl Fn([usize; 3]) -> 
         let i = [0, 1, 2].map(|k| i[k].min(c[k] - 1));
         (i[0] + c[0] * (i[1] + c[1] * i[2])) as u32
     };
-    let mut out = Selection { points: vec![], cells: vec![], all_points, all_cells };
     let wide: Vec<usize> = (0..3).filter(|&k| d[k] > 1).collect();
+    let mut out = Selection { points: vec![], cells: vec![], all_points, all_cells, is_solid: wide.len() == 3 };
     match wide[..] {
         [] => {
             let p = mesh.add_point(point([0; 3]))?;

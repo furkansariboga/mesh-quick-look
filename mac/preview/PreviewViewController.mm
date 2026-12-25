@@ -8,7 +8,10 @@
 @interface PreviewViewController : NSViewController <QLPreviewingController>
 @end
 
-@implementation PreviewViewController
+@implementation PreviewViewController {
+    void (^_load)(void);  // until the file is loaded
+    BOOL _cancelled;
+}
 
 - (void)loadView {
     self.view = [[MQLViewerView alloc] initWithFrame:NSMakeRect(0, 0, 900, 640)];
@@ -25,18 +28,33 @@
         if (pending) pending(nil);
         pending = nil;
     };
-    [(MQLViewerView *)self.view loadURL:url
-                             completion:^(NSError *error) {
-                                 // The view shows the message itself.
-                                 if (error) os_log_error(log, "The file can't be shown: %{public}@", error.localizedDescription);
-                                 else os_log(log, "Showing the model");
-                                 ready();
-                             }];
+    __weak PreviewViewController *weakSelf = self;
+    _cancelled = NO;
+    _load = ^{
+        [(MQLViewerView *)weakSelf.view loadURL:url
+                                     completion:^(NSError *error) {
+                                         PreviewViewController *controller = weakSelf;
+                                         if (controller) controller->_load = nil;
+                                         // The view shows the message itself.
+                                         if (error) os_log_error(log, "The file can't be shown: %{public}@", error.localizedDescription);
+                                         else os_log(log, "Showing the model");
+                                         ready();
+                                     }];
+    };
+    _load();
     dispatch_after(dispatch_time(DISPATCH_TIME_NOW, NSEC_PER_SEC * 4 / 10), dispatch_get_main_queue(), ready);
+}
+
+// Quick Look can show a view again that it hid while the file was loading.
+- (void)viewWillAppear {
+    [super viewWillAppear];
+    if (_cancelled && _load) _load();
+    _cancelled = NO;
 }
 
 - (void)viewDidDisappear {
     [super viewDidDisappear];
+    _cancelled = YES;
     [(MQLViewerView *)self.view cancel];
 }
 

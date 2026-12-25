@@ -254,3 +254,84 @@ fn external_entities_are_not_read() {
     let xml = xml.replacen("<VTKFile", "<!DOCTYPE a [<!ENTITY x SYSTEM \"file:///etc/passwd\">]><VTKFile", 1);
     assert!(read("a.vtu", xml.replacen("Name=\"temperature\"", "Name=\"&x;\"", 1)).unwrap().fields.iter().all(|f| !f.name.contains("root")));
 }
+
+#[track_caller]
+fn quick(name: &str, data: impl AsRef<[u8]>) -> Result<Model> {
+    let start = Instant::now();
+    let result = read(name, data);
+    assert!(start.elapsed() < Duration::from_secs(20), "{name} took {:?}", start.elapsed());
+    result
+}
+
+const SQUARE: &str = "*NODE\n1,0,0,0\n2,1,0,0\n3,1,1,0\n4,0,1,0\n";
+
+#[test]
+fn many_sets_and_sections() {
+    let set = |i: usize| format!("*ELEMENT,TYPE=S4,ELSET=setname{:06}\n{i},1,2,3,4\n", i % 20_000);
+    let m = quick("a.inp", format!("{SQUARE}{}", (1..=200_000).map(set).collect::<String>())).unwrap();
+    assert_eq!(m.cell_count, 200_000);
+    let sections: String = (0..2000).map(|i| format!("*SHELL SECTION,ELSET=other{i}\n1.\n")).collect();
+    let instances: String = (0..300).map(|i| format!("*INSTANCE,NAME=I{i},PART=P\n*END INSTANCE\n")).collect();
+    let part: String = (1..=20_000).map(set).collect();
+    quick("a.inp", format!("*PART,NAME=P\n{SQUARE}{part}{sections}*END PART\n{instances}")).unwrap();
+}
+
+#[test]
+fn overlapping_ranges_stop_at_the_deadline() {
+    let ranges = "1,1000000,999999\n".repeat(200_000);
+    let data = format!("{SQUARE}*ELEMENT,TYPE=S4,ELSET=E\n1,1,2,3,4\n*ELGEN,ELSET=E\n1,1000000,0,1\n*ELSET,ELSET=Q,GENERATE\n{ranges}*SOLID SECTION,ELSET=Q\n1.\n");
+    let start = Instant::now();
+    let options = LoadOptions { deadline: Some(start + Duration::from_secs(3)), ..LoadOptions::default() };
+    assert!(load_bytes(data.into_bytes(), Path::new("a.inp"), &options).is_err());
+    assert!(start.elapsed() < Duration::from_secs(8), "{:?}", start.elapsed());
+}
+
+#[test]
+fn many_sections_and_lines_in_gmsh_files() {
+    let head = "$MeshFormat\n2.2 0 8\n$EndMeshFormat\n";
+    let n = 100_000;
+    let nodes: String = (0..n).map(|i| format!("{} {i} {} 0\n", n - i, i % 7)).collect();
+    let elements = "$Elements\n1\n1 2 0 1 2 3\n$EndElements\n".repeat(50_000);
+    quick("a.msh", format!("{head}$Nodes\n{n}\n{nodes}$EndNodes\n{elements}")).unwrap();
+    // A wheel: all faces and all lines meet at its hub.
+    let rim = |i: usize| i % n + 2;
+    let nodes: String = (0..n).map(|i| format!("{} {} {} 0\n", rim(i), (i as f64 / 1e4).cos(), (i as f64 / 1e4).sin())).collect();
+    let faces: String = (0..n).map(|i| format!("{} 2 0 1 {} {}\n", i + 1, rim(i), rim(i + 1))).collect();
+    let lines: String = (0..n).map(|i| format!("{} 1 0 1 {}\n", n + i + 1, rim(i))).collect();
+    let m = quick("a.msh", format!("{head}$Nodes\n{}\n1 0 0 0\n{nodes}$EndNodes\n$Elements\n{}\n{faces}{lines}$EndElements\n", n + 1, 2 * n)).unwrap();
+    assert_eq!(m.lines.len(), 0);
+}
+
+#[test]
+fn many_results_and_wild_extents_in_xml() {
+    let arrays: String = (0..50_000).map(|i| format!("<DataArray type=\"Float32\" Name=\"field{i:06}\">1</DataArray>")).collect();
+    let head = "<VTKFile type=\"UnstructuredGrid\"><UnstructuredGrid><Piece NumberOfPoints=\"1\" NumberOfCells=\"0\"><Points><DataArray type=\"Float32\" NumberOfComponents=\"3\">0 0 0</DataArray></Points>";
+    let m = quick("a.vtu", format!("{head}<PointData>{arrays}</PointData></Piece></UnstructuredGrid></VTKFile>")).unwrap();
+    assert!(m.fields.len() <= 200 && !m.notes.is_empty());
+    let grid = "<VTKFile type=\"ImageData\"><ImageData WholeExtent=\"-1e300 1e300 0 1 0 1\"><Piece Extent=\"-1e300 1e300 0 1 0 1\"></Piece></ImageData></VTKFile>";
+    assert!(quick("a.vti", grid).is_err());
+    // The last number that there is.
+    let max = i64::MAX;
+    quick("a.inp", format!("{SQUARE}*ELSET,ELSET=A\n{max},{}\n{max}\n*ELEMENT,TYPE=S4\n1,1,2,3,4\n", i64::MIN)).unwrap();
+}
+
+/// Triangles across the whole model, all from the same few points.
+fn layers(count: usize) -> Vec<u8> {
+    let k = 120;
+    let points: String = (0..k).map(|i| (i as f64 * std::f64::consts::TAU / k as f64).sin_cos()).map(|(s, c)| format!("{c} {s} 0\n")).collect();
+    let third = k / 3;
+    let faces = (0..third).flat_map(|a| (third..2 * third).flat_map(move |b| (2 * third..k).map(move |c| format!("3 {a} {b} {c}\n"))));
+    let faces: String = faces.take(count).collect();
+    format!("# vtk DataFile Version 3.0\nt\nASCII\nDATASET POLYDATA\nPOINTS {k} float\n{points}POLYGONS {count} {}\n{faces}", 4 * count).into_bytes()
+}
+
+#[test]
+fn layers_on_top_of_each_other() {
+    // The graphics chip would have to draw all of them.
+    assert!(quick("a.vtk", layers(60_000)).is_err());
+    let m = quick("a.vtk", layers(2000)).unwrap();
+    let start = Instant::now();
+    assert!(raster::render_until(&m, 1024, 1024, Some(start)).is_none());
+    assert!(start.elapsed() < Duration::from_secs(5), "{:?}", start.elapsed());
+    assert!(raster::render_until(&m, 32, 32, None).is_some());
+}

@@ -9,6 +9,9 @@ use crate::model::{Face, Model, Result, NONE, TOO_LARGE};
 /// Faces that meet at less than 35 degrees are shaded as one surface.
 const CREASE_COSINE: f32 = 0.819;
 const MAX_VALENCE: usize = 128;
+/// How often the surface may cover the whole picture. The graphics chip has to
+/// draw every layer, and a small file can ask for millions of them.
+const MAX_LAYERS: f64 = 1000.0;
 /// Cutting up a polygon with many corners takes too long.
 const MAX_CLIPPED: usize = 400;
 
@@ -84,12 +87,16 @@ struct Reader<'m, 'o> {
     mesh: &'m Mesh<'o>,
     corners: Vec<u32>,
     middles: Vec<u32>,
+    /// The last face had all its nodes, but some of them are the same.
+    collapsed: bool,
 }
 impl Reader<'_, '_> {
     fn usable(&self, node: u32) -> bool {
         self.mesh.points.get(node as usize).is_some_and(|p| p.iter().all(|c| c.is_finite()))
     }
+    /// False: the face can't be drawn. `collapsed` tells if that is no damage.
     fn read(&mut self, element: u32, face: u32) -> bool {
+        self.collapsed = false;
         let e = element as usize;
         if !self.mesh.elements[e].face(self.mesh.nodes_of(e), face, &mut self.corners, &mut self.middles) {
             return false;
@@ -108,7 +115,8 @@ impl Reader<'_, '_> {
                 self.corners.pop();
             }
         }
-        self.corners.len() >= 3
+        self.collapsed = self.corners.len() < 3;
+        !self.collapsed
     }
     /// The same for every face with the same corners.
     fn key(&self, sorted: &mut Vec<u32>) -> [u32; 4] {
@@ -129,6 +137,22 @@ impl Reader<'_, '_> {
     }
 }
 
+/// True for two elements with the same nodes, in any order.
+fn same_corners(mesh: &Mesh, a: u32, b: u32) -> bool {
+    let (a, b) = (mesh.nodes_of(a as usize), mesh.nodes_of(b as usize));
+    let sum = |n: &[u32]| n.iter().fold(0u64, |s, &n| s + u64::from(n));
+    // Neighbors nearly always differ here already.
+    if a.len() != b.len() || sum(a) != sum(b) {
+        return false;
+    }
+    let sorted = |n: &[u32]| {
+        let mut n = n.to_vec();
+        n.sort_unstable();
+        n
+    };
+    sorted(a) == sorted(b)
+}
+
 /// Turns the number of items in each bucket into the place where the bucket starts.
 fn starts(counts: &mut [u32]) {
     let mut sum = 0u32;
@@ -141,7 +165,7 @@ pub fn build(mut mesh: Mesh) -> Result<Model> {
     let options = mesh.options;
     options.check()?;
     let mut model = Model::default();
-    let mut reader = Reader { mesh: &mesh, corners: vec![], middles: vec![] };
+    let mut reader = Reader { mesh: &mesh, corners: vec![], middles: vec![], collapsed: false };
 
     // All faces, sorted by their lowest node: a face that two volume elements
     // share is inside, and nobody can see it.
@@ -158,7 +182,8 @@ pub fn build(mut mesh: Mesh) -> Result<Model> {
                 first[reader.lowest() as usize] += 1;
                 total += 1;
             } else {
-                bad = true;
+                // Meshers put the corners of a brick together to get a wedge.
+                bad |= !reader.collapsed;
             }
         });
         broken += u64::from(bad);
@@ -198,7 +223,11 @@ pub fn build(mut mesh: Mesh) -> Result<Model> {
         }
         bucket.sort_unstable();
         for same in bucket.chunk_by(|a, b| a.0 == b.0) {
-            let volumes = same.iter().take_while(|s| !s.1).count();
+            let mut volumes = same.iter().take_while(|s| !s.1).count();
+            // Elements on top of each other, for two materials in one place, have no inside between them.
+            if volumes > 1 && same[1..volumes].iter().all(|s| same_corners(&mesh, same[0].2[0], s.2[0])) {
+                volumes = 1;
+            }
             if volumes < 2 {
                 let [e, f] = same[0].2;
                 let other = if volumes == 1 { same.get(1).map_or(NONE, |s| s.2[0]) } else { NONE };
@@ -216,6 +245,7 @@ pub fn build(mut mesh: Mesh) -> Result<Model> {
     let mut normals: Vec<([f32; 3], f64)> = Vec::with_capacity(visible.len());
     let mut ring: Vec<u32> = Vec::new();
     let mut places: Vec<[f32; 3]> = Vec::new();
+    let mut area = 0f64;
     for (i, &[e, f, other]) in visible.iter().enumerate() {
         if i & 0xFFFF == 0 {
             options.check()?;
@@ -235,6 +265,7 @@ pub fn build(mut mesh: Mesh) -> Result<Model> {
         places.extend(ring.iter().map(|&n| mesh.points[n as usize]));
         let normal = ring_normal(&places);
         normals.push(normalize(normal));
+        area += normals[i].1 / 2.0;
         model.faces.push(Face { first_vertex: start, cell: e, other });
         model.positions.extend(&places);
         model.nodes.extend(&ring);
@@ -257,6 +288,13 @@ pub fn build(mut mesh: Mesh) -> Result<Model> {
         }
     }
     drop(visible);
+    let extent = [0, 1, 2].map(|k| {
+        let (lo, hi) = model.positions.iter().fold((f32::MAX, f32::MIN), |(lo, hi), p| (lo.min(p[k]), hi.max(p[k])));
+        f64::from(hi) - f64::from(lo)
+    });
+    if !model.positions.is_empty() && area > MAX_LAYERS * extent.iter().map(|e| e * e).sum::<f64>() {
+        return Err("Too many surfaces of this mesh cover each other to preview it.".into());
+    }
     let surface_vertices = model.positions.len();
 
     // The vertices at each node.
@@ -287,7 +325,10 @@ pub fn build(mut mesh: Mesh) -> Result<Model> {
     };
     let is_on_surface = |a: u32, b: u32| {
         let list = |n: u32| first.get(n as usize).zip(first.get(n as usize + 1)).map_or(&[][..], |(&s, &e)| &at_node[s as usize..e as usize]);
-        list(a).iter().any(|&v| neighbors(v).iter().any(|&w| model.nodes[w as usize] == b))
+        // The shorter one: all faces of a fan meet at one node.
+        let (here, there, other) = if list(a).len() <= list(b).len() { (list(a), a, b) } else { (list(b), b, a) };
+        debug_assert!(here.iter().all(|&v| model.nodes[v as usize] == there));
+        here.iter().any(|&v| neighbors(v).iter().any(|&w| model.nodes[w as usize] == other))
     };
 
     let mut smooth = vec![[0f32; 3]; surface_vertices];
@@ -350,7 +391,10 @@ pub fn build(mut mesh: Mesh) -> Result<Model> {
             if e & 0xFFF == 0 {
                 options.check()?;
             }
-            if *element == Element::Line && mesh.nodes_of(e).windows(2).all(|p| is_on_surface(p[0], p[1])) {
+            let nodes = mesh.nodes_of(e);
+            // Curved ones of a high order lie on faces that are drawn with straight edges.
+            let is_border = || nodes.windows(2).all(|p| is_on_surface(p[0], p[1])) || (nodes.len() > 1 && is_on_surface(nodes[0], nodes[nodes.len() - 1]));
+            if *element == Element::Line && is_border() {
                 hidden.insert(e);
             }
         }

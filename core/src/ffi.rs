@@ -10,6 +10,10 @@ use std::ffi::{c_char, c_int, c_void, CStr, CString, OsStr};
 use std::os::unix::ffi::OsStrExt;
 use std::panic::{catch_unwind, AssertUnwindSafe};
 use std::path::Path;
+use std::time::{Duration, Instant};
+
+/// Finder waits, and shows the plain icon if there is no picture.
+const MAX_THUMBNAIL_TIME: Duration = Duration::from_secs(6);
 
 /// Runs `f`. A panic must not unwind into C.
 fn guard<T>(fallback: T, f: impl FnOnce() -> T) -> T {
@@ -205,7 +209,8 @@ pub unsafe extern "C" fn mql_model_thumbnail(model: *const ModelHandle, width: u
     let model = unsafe { &(*model).model };
     let out = unsafe { std::slice::from_raw_parts_mut(pixels, size) };
     guard(false, || {
-        let image = raster::render(model, width, height);
+        let deadline = Instant::now().checked_add(MAX_THUMBNAIL_TIME);
+        let Some(image) = raster::render_until(model, width, height, deadline) else { return false };
         if image.len() != out.len() {
             return false;
         }

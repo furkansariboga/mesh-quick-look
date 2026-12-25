@@ -30,6 +30,8 @@ pub struct Mesh<'o> {
 }
 
 const MAX_NOTES: usize = 4;
+/// Nobody can tell more of them apart, and their names take memory.
+const MAX_GROUPS: usize = 100_000;
 
 impl<'o> Mesh<'o> {
     pub fn new(options: &'o LoadOptions<'o>) -> Self {
@@ -59,6 +61,14 @@ impl<'o> Mesh<'o> {
         }
     }
 
+    /// Suggests an origin. The first point can be far from all others, when it is
+    /// only a mark, and then floats would be too coarse for these.
+    pub fn center_on(&mut self, p: [f64; 3]) {
+        if p.iter().all(|c| c.is_finite()) {
+            self.origin.get_or_insert(p);
+        }
+    }
+
     pub fn add_point(&mut self, p: [f64; 3]) -> Result<u32> {
         let n = self.points.len();
         if n >= self.options.max_items {
@@ -79,6 +89,9 @@ impl<'o> Mesh<'o> {
     pub fn group(&mut self, name: &str) -> u32 {
         if let Some(&g) = self.group_numbers.get(name) {
             return g;
+        }
+        if self.group_names.len() >= MAX_GROUPS {
+            return NONE;
         }
         let g = self.group_names.len() as u32;
         self.group_names.push(scan::label(name.as_bytes()));
